@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+var errFragmented = errors.New("fragmentation_unsupported")
+
 const continuityProtocol = "moo-continuity-v1"
 
 const defaultWriteWait = 5 * time.Second
@@ -102,13 +104,14 @@ func headerContainsToken(v string, token string) bool {
 	return false
 }
 
-func (c *wsConn) writeLoop(ch <-chan outbound) {
+func (c *wsConn) writeLoop(ch <-chan outbound) error {
 	for msg := range ch {
 		_ = c.conn.SetWriteDeadline(time.Now().Add(defaultWriteWait))
 		if err := c.writeFrame(msg.opcode, msg.data); err != nil {
-			return
+			return err
 		}
 	}
+	return nil
 }
 
 func (c *wsConn) readFrame() (byte, []byte, error) {
@@ -160,6 +163,12 @@ func (c *wsConn) readFrame() (byte, []byte, error) {
 		payload[i] ^= mask[i%4]
 	}
 
+	if h[0]&0x80 == 0 || opcode == 0 {
+		return 0, nil, errFragmented
+	}
+	if opcode >= opClose && (ln > 125 || (opcode == opClose && ln == 1)) {
+		return 0, nil, errors.New("invalid control frame")
+	}
 	return opcode, payload, nil
 }
 

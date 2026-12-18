@@ -73,6 +73,15 @@ func (f *continuityFixture) publish(s string) {
 
 func (f *continuityFixture) connect() {
 	f.t.Helper()
+	f.openSocket()
+	op, msg := f.frame()
+	if op != opText || string(msg) != "WELCOME "+f.relay.SessionID() {
+		f.t.Fatalf("unexpected welcome: %q", msg)
+	}
+}
+
+func (f *continuityFixture) openSocket() <-chan struct{} {
+	f.t.Helper()
 	server, peer := net.Pipe()
 	f.peer = peer
 	peer.SetDeadline(time.Now().Add(5 * time.Second))
@@ -85,10 +94,7 @@ func (f *continuityFixture) connect() {
 		peer.Close()
 		awaitContinuitySignal(f.t, done)
 	})
-	op, msg := f.frame()
-	if op != opText || string(msg) != "WELCOME "+f.relay.SessionID() {
-		f.t.Fatalf("unexpected welcome: %q", msg)
-	}
+	return done
 }
 
 // These fixtures use only short, single-frame messages. A zero mask key

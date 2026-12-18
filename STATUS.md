@@ -4,7 +4,7 @@ Project status snapshot for `moo-client`.
 
 ## Relay continuity
 
-`moo-continuity-v1` is approved. Regression tests cover v1 negotiation, session-bound replay, duplicate attachment rejection and publication during blocked historical delivery. The relay implements negotiation, attachment and atomic replay. The existing clients and end-to-end scripts still require migration. See [the contract](docs/RELAY_CONTINUITY.md).
+`moo-continuity-v1` is approved. Regression tests cover v1 negotiation, session-bound replay, duplicate attachment rejection and publication during blocked historical delivery. The relay implements negotiation, atomic replay, bounded upstream command writes, slow-client isolation and bounded WebSocket termination. The existing clients and end-to-end scripts still require migration. See [the contract](docs/RELAY_CONTINUITY.md).
 
 ## Phase status
 

@@ -1,6 +1,6 @@
 # Approved relay continuity contract
 
-Status: approved target for the unreleased relay and clients. The Go relay implements negotiation, attachment validation and the replay-to-live handoff. Client migration and failure-lifecycle validation are pending.
+Status: approved target for the unreleased relay and clients. The Go relay implements negotiation, attachment validation and the replay-to-live handoff. The Go relay also implements bounded command writes, per-client failure isolation and bounded terminal draining. Native and CLI client migration is pending.
 
 ## Negotiation and attachment
 
@@ -27,6 +27,7 @@ After upgrade, signal a terminal application error with a single unmasked WebSoc
 | 1008 | `session_changed` | The requested session differs from S. |
 | 1008 | `already_attached` | A second HELLO or RESUME arrives on an accepted attachment. |
 | 1008 | `invalid_command` | Unknown command, malformed command shape (including missing arguments), or SEND before attachment. |
+| 1003 | `fragmentation_unsupported` | A non-final frame or continuation frame arrives. Commands must fit in one complete text frame (maximum payload 1 MiB). |
 | 1011 | `upstream_down` | The upstream session is unavailable or terminates. Apply bounded draining on an already accepted attachment. |
 | 1008 | `slow_client` | The attachment exceeds its delivery capacity. Send the close reason if the transport permits it. |
 
@@ -47,6 +48,14 @@ All attached clients share one upstream, with independent cursors. Downstream de
 EOF or terminal upstream failure ends S. Refuse new attachments to S. Drain final accepted bytes, including bytes returned alongside EOF, to healthy clients before closing. Bound drain time so a blocked peer cannot indefinitely delay termination.
 
 Preserve each client's command order. Serialize complete commands across clients at command boundaries. Discard incomplete commands. Submit an accepted SEND at most once, even if its client disconnects. A partial upstream write or missing confirmation leaves execution uncertain. Never automatically retry an uncertain command, including on a replacement upstream.
+
+### Go relay lifecycle guarantees
+
+- Each client has room for 32 queued ordinary messages plus a reserved terminal Close. A full queue removes only that attachment from publication. Its FIFO drains a contiguous prefix before the best-effort Close.
+- One five-second wall-clock budget starts when an attachment enters termination. It covers any in-flight frame, queued output, the terminal Close and the peer acknowledgement. Progress on individual frames never extends it. The server echoes a peer-initiated Close. After a server-initiated Close, it waits for the peer Close or transport loss until the same deadline. A blocked peer can lose the tail and the reason frame.
+- Command writes share one upstream writer. Each command has five seconds total to acquire the writer and submit its bytes. Admission timeout, a short write or a write error ends the upstream session. On terminal failure the relay wakes waiting senders and closes the TCP socket to interrupt outstanding I/O. Delivery after a partial write remains uncertain.
+- Bytes returned by a read alongside EOF are published before the session is marked unavailable, under the same lock. Later WebSocket connections receive a terminal Close without WELCOME, READY or DATA. A new upstream session requires a new relay instance.
+- A truncated frame produces no command. Fragmented messages are explicitly rejected before dispatch. An accepted complete command can finish after its downstream socket disconnects. Reattachment never triggers command retransmission.
 
 ## Deterministic acceptance cases
 
