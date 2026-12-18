@@ -2,7 +2,9 @@
 
 Go relay between LambdaMOO TCP and client WebSocket connections.
 
-Key behavior:
+The [approved relay contract](../docs/RELAY_CONTINUITY.md) defines the target handshake, replay boundaries and failure semantics.
+
+Current pre-v1 behavior:
 - single upstream TCP session to MOO
 - multiple WebSocket clients
 - rolling 1 MB buffer for replay

@@ -2,6 +2,10 @@
 
 Project status snapshot for `moo-client`.
 
+## Relay continuity
+
+`moo-continuity-v1` is approved. Red-phase integration tests demonstrate duplicate replay and live output preceding history in the existing relay. Relay implementation and client migration are pending. See [the contract](docs/RELAY_CONTINUITY.md).
+
 ## Phase status
 
 - Phase 1: Basic relay (complete)

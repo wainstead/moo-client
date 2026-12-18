@@ -21,7 +21,11 @@ Priority order:
 - Proxy never generates commands on its own.
 - UI must not parse raw network text directly; raw text classification belongs in `core/`.
 
-## Protocol (locked)
+## Protocol development
+
+Follow the [approved relay continuity contract](docs/RELAY_CONTINUITY.md) for relay and future client work. There is one negotiated protocol and no compatibility mode.
+
+### Current pre-v1 implementation
 
 Client -> Proxy
 - `HELLO <session-id>`

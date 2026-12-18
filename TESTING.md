@@ -62,6 +62,10 @@ cd ../macos-app
 swift build
 ```
 
+### Relay continuity regressions
+
+From `proxy/`, run `go test ./internal -run TestContinuity -count=1 -v`. The tests drive the current frame handler and upstream pump through local in-memory connections. Both are expected to fail on the pre-v1 implementation with transcript mismatches. Timeouts guard against hangs and do not determine ordering.
+
 ## 2. Start local LambdaMOO
 
 From repo root:
