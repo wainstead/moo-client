@@ -13,6 +13,25 @@ One upstream TCP connection has one session ID S. After upgrade the relay sends 
 
 On acceptance the relay sends `READY <start-offset>` before binary frames prefixed with ASCII `DATA `. WELCOME alone does not mean attached. A second attachment request is a protocol error and cannot replay anything. PING/PONG remain text control messages. SEND is accepted only after attachment.
 
+## Wire errors and rejection
+
+During a valid WebSocket upgrade, match the case-sensitive token `moo-continuity-v1` anywhere in the offered protocol list, including repeated header fields. Success is HTTP 101 with exactly one selected `Sec-WebSocket-Protocol: moo-continuity-v1`. An absent offer or a list with no matching token receives HTTP 400, no selected protocol and no WebSocket frames. Clients use the status and selection, never an HTTP diagnostic body, to determine negotiation success.
+
+After upgrade, signal a terminal application error with a single unmasked WebSocket Close frame (FIN=1, opcode 0x8). Its payload is the two-byte unsigned status in network byte order immediately followed by the exact ASCII reason token below, with no separator, newline, NUL or explanatory text. For example, an expired cursor uses payload bytes `03 f0` followed by ASCII `history_expired`. There is no separate text error frame. End the attachment using the WebSocket closing handshake. After sending Close, send no further application frames. Transport loss without a complete Close frame conveys no application reason.
+
+| Status | Reason token | Condition |
+|---|---|---|
+| 1008 | `invalid_offset` | A supplied cursor contains anything other than ASCII digits or exceeds the unsigned 64-bit range. |
+| 1008 | `history_expired` | The cursor is below F. |
+| 1008 | `ahead_of_tip` | The cursor exceeds T. |
+| 1008 | `session_changed` | The requested session differs from S. |
+| 1008 | `already_attached` | A second HELLO or RESUME arrives on an accepted attachment. |
+| 1008 | `invalid_command` | Unknown command, malformed command shape (including missing arguments), or SEND before attachment. |
+| 1011 | `upstream_down` | The upstream session is unavailable or terminates. Apply bounded draining on an already accepted attachment. |
+| 1008 | `slow_client` | The attachment exceeds its delivery capacity. Send the close reason if the transport permits it. |
+
+A rejected initial request gets neither READY nor DATA. A rejected second request gets no additional READY or replay. For attachment requests, check upstream availability, attachment state, command shape, session identity, cursor syntax and cursor range in that order. Errors are terminal for that WebSocket. An application-level rejection affects only that attachment.
+
 ## Bytes and replay
 
 The tip T counts upstream payload bytes since S began. The floor F is the oldest retained offset. Retained bytes occupy [F,T). A checkpoint (S,C) identifies the next unapplied byte. Prefixes, WebSocket boundaries and text decoding do not count toward offsets. A client retaining a partial record must preserve parser state with its checkpoint or resume from the beginning of that record.

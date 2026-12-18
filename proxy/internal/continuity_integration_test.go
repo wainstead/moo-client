@@ -3,8 +3,10 @@ package internal
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -104,6 +106,12 @@ func (f *continuityFixture) command(s string) {
 
 func (f *continuityFixture) frame() (byte, []byte) {
 	f.t.Helper()
+	op, size := f.frameHeader()
+	return op, f.readBytes(size)
+}
+
+func (f *continuityFixture) frameHeader() (byte, int) {
+	f.t.Helper()
 	var header [2]byte
 	if _, err := io.ReadFull(f.peer, header[:]); err != nil {
 		f.t.Fatal(err)
@@ -111,11 +119,16 @@ func (f *continuityFixture) frame() (byte, []byte) {
 	if header[0]&0x80 == 0 || header[1] > 125 {
 		f.t.Fatalf("unexpected fixture frame header %x", header)
 	}
-	payload := make([]byte, header[1])
+	return header[0] & 15, int(header[1])
+}
+
+func (f *continuityFixture) readBytes(size int) []byte {
+	f.t.Helper()
+	payload := make([]byte, size)
 	if _, err := io.ReadFull(f.peer, payload); err != nil {
 		f.t.Fatal(err)
 	}
-	return header[0] & 15, payload
+	return payload
 }
 
 func (f *continuityFixture) assertTranscript(want string) {
@@ -140,22 +153,63 @@ func (f *continuityFixture) assertTranscript(want string) {
 	}
 }
 
-func TestContinuityDuplicateReplay(t *testing.T) {
+func (f *continuityFixture) expectReady(offset string) {
+	f.t.Helper()
+	op, msg := f.frame()
+	if op != opText || string(msg) != "READY "+offset {
+		f.t.Fatalf("expected READY %s, got opcode %d payload %q", offset, op, msg)
+	}
+}
+
+func TestContinuityResumeExactlyOnce(t *testing.T) {
 	f := newContinuityFixture(t)
-	f.publish("A\nB\n")
+	f.publish("A\nx\nx\n")
 	f.connect()
-	// Drive the actual pre-v1 iOS initial handshake.
-	f.command("HELLO " + f.relay.SessionID())
-	f.command("RESUME 0")
-	f.assertTranscript("A\nB\n")
+	f.command("RESUME " + f.relay.SessionID() + " 2")
+	f.expectReady("2")
+	f.assertTranscript("x\nx\n")
+	// A second attachment decision must close without queuing more history.
+	f.command("RESUME " + f.relay.SessionID() + " 2")
+	op, msg := f.frame()
+	if op != opClose || len(msg) < 2 || binary.BigEndian.Uint16(msg) != 1008 || string(msg[2:]) != "already_attached" {
+		t.Fatalf("expected terminal already_attached close, got opcode %d payload %q", op, msg)
+	}
 }
 
 func TestContinuityReplayBeforeLive(t *testing.T) {
 	f := newContinuityFixture(t)
 	f.publish("history\n")
 	f.connect()
-	// Force a live broadcast after registration but before history selection.
-	f.publish("live\n")
+	f.publish("before\n")
 	f.command("HELLO " + f.relay.SessionID())
-	f.assertTranscript("history\nlive\n")
+	f.expectReady("0")
+	f.assertTranscript("history\nbefore\n")
+}
+
+func TestContinuityLiveDuringReplay(t *testing.T) {
+	f := newContinuityFixture(t)
+	f.publish("abcd")
+	f.connect()
+	f.command("RESUME " + f.relay.SessionID() + " 1")
+	f.expectReady("1")
+
+	// Reading the first historical DATA header proves replay has started.
+	// net.Pipe is unbuffered: its payload cannot finish delivery until read.
+	op, size := f.frameHeader()
+	if op != opBinary || size <= len("DATA ") {
+		t.Fatalf("expected nonempty historical DATA, got opcode %d length %d", op, size)
+	}
+	f.publish("ef")
+	first := f.readBytes(size)
+	if !bytes.HasPrefix(first, []byte("DATA ")) {
+		t.Fatalf("invalid DATA prefix: %q", first)
+	}
+	// Accept arbitrary historical frame splits. Bytes published during the
+	// blocked write must appear once, after all remaining historical bytes.
+	history := string(first[len("DATA "):])
+	if !strings.HasPrefix("bcd", history) {
+		t.Fatalf("unexpected initial historical bytes %q", history)
+	}
+	f.publish("g")
+	f.assertTranscript("bcd"[len(history):] + "efg")
 }
