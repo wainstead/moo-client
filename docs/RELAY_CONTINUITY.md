@@ -1,6 +1,6 @@
 # Approved relay continuity contract
 
-Status: approved target for the unreleased relay and clients. The current implementation predates this contract.
+Status: approved target for the unreleased relay and clients. The Go relay implements negotiation, attachment validation and the replay-to-live handoff. Client migration and failure-lifecycle validation are pending.
 
 ## Negotiation and attachment
 
@@ -11,7 +11,7 @@ One upstream TCP connection has one session ID S. After upgrade the relay sends 
 - `HELLO <S>` requests all available retained history.
 - `RESUME <S> <C>` requests bytes starting at the checkpoint C.
 
-On acceptance the relay sends `READY <start-offset>` before binary frames prefixed with ASCII `DATA `. WELCOME alone does not mean attached. A second attachment request is a protocol error and cannot replay anything. PING/PONG remain text control messages. SEND is accepted only after attachment.
+On acceptance the relay sends `READY <start-offset>` before binary frames prefixed with ASCII `DATA `. WELCOME alone does not mean attached. A second attachment request is a protocol error and cannot replay anything. For application text PING, enqueue text PONG behind all DATA already queued for that attachment when the relay processes PING. This ordering marker says nothing about bytes the upstream pump has yet to publish. WebSocket control-frame ping is independent. SEND is accepted only after attachment.
 
 ## Wire errors and rejection
 

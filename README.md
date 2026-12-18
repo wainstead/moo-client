@@ -17,7 +17,7 @@ Architecture model: single upstream MOO connection, multiple concurrent WebSocke
 - Phase 8: minimal iOS chat UI layer (done)
 - CLI plan (A-D): interactive/debug CLI, persisted resume state, classifier parity fixtures, scripted scenarios (done)
 
-The [approved relay continuity contract](docs/RELAY_CONTINUITY.md) defines the next protocol. The phase status and runnable examples below describe the pre-v1 implementation.
+The [approved relay continuity contract](docs/RELAY_CONTINUITY.md) defines the protocol now required by the Go relay. The phase status and runnable examples below describe the pre-v1 implementation.
 Testing instructions live in `TESTING.md`.
 Top-level convenience commands are available via `Makefile` (run `make help`).
 Development guidelines live in `HACKING.md`.

@@ -213,3 +213,45 @@ func TestContinuityLiveDuringReplay(t *testing.T) {
 	f.publish("g")
 	f.assertTranscript("bcd"[len(history):] + "efg")
 }
+
+func TestContinuityAttachmentWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name, history, command, ready, replay, rejection string
+	}{
+		{"empty", "", "HELLO SESSION", "0", "", ""},
+		{"empty_resume", "", "RESUME SESSION 0", "0", "", ""},
+		{"fresh_wrapped", "abcdef", "HELLO SESSION", "2", "cdef", ""},
+		{"floor", "abcdef", "RESUME SESSION 2", "2", "cdef", ""},
+		{"tip", "abcdef", "RESUME SESSION 6", "6", "", ""},
+		{"expired", "abcdef", "RESUME SESSION 1", "", "", "history_expired"},
+		{"future", "abcdef", "RESUME SESSION 7", "", "", "ahead_of_tip"},
+		{"negative", "", "RESUME SESSION -1", "", "", "invalid_offset"},
+		{"overflow", "", "RESUME SESSION 18446744073709551616", "", "", "invalid_offset"},
+		{"missing_cursor", "", "RESUME SESSION", "", "", "invalid_command"},
+		{"wrong_session", "", "RESUME old 0", "", "", "session_changed"},
+		{"wrong_hello", "", "HELLO old", "", "", "session_changed"},
+		{"premature_send", "", "SEND look", "", "", "invalid_command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContinuityFixture(t)
+			f.relay.mu.Lock()
+			f.relay.buffer = newRingBuffer(4)
+			f.relay.mu.Unlock()
+			if tc.history != "" {
+				f.publish(tc.history)
+			}
+			f.connect()
+			f.command(strings.ReplaceAll(tc.command, "SESSION", f.relay.SessionID()))
+			if tc.rejection != "" {
+				op, msg := f.frame()
+				if op != opClose || len(msg) < 2 || binary.BigEndian.Uint16(msg) != 1008 || string(msg[2:]) != tc.rejection {
+					t.Fatalf("expected close 1008 %q, got opcode %d payload %q", tc.rejection, op, msg)
+				}
+				return
+			}
+			f.expectReady(tc.ready)
+			f.publish("g")
+			f.assertTranscript(tc.replay + "g")
+		})
+	}
+}

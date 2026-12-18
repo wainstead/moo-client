@@ -64,7 +64,7 @@ swift build
 
 ### Relay continuity regressions
 
-From `proxy/`, run `go test ./internal -run TestContinuity -count=1 -v`. The permanent v1 tests drive the frame handler and upstream pump over in-memory connections and exercise the HTTP upgrade on loopback. Against the pre-v1 relay, expect failures at READY or protocol negotiation. The mid-replay case waits for a historical frame header and withholds the payload read while the upstream pump publishes live bytes. Timeouts guard against hangs and do not determine ordering.
+From `proxy/`, run `go test ./internal -run TestContinuity -count=1 -v`. The permanent v1 tests drive the frame handler and upstream pump over in-memory connections and exercise the HTTP upgrade on loopback. Run the Go suite with the race detector using `go test -race ./...`. The v1 negotiation and attachment cases should pass. The mid-replay case waits for a historical frame header and withholds the payload read while the upstream pump publishes live bytes. Timeouts guard against hangs and do not determine ordering.
 
 ## 2. Start local LambdaMOO
 
