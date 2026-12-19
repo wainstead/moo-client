@@ -66,7 +66,7 @@ Flags:
 - `--raw`
 - `--events`
 - `--json`
-- `--no-resume`
+- `--no-resume` (fresh retained history on each attach; see the [v1 option semantics](../core/README.md#continuity-v1-options-and-lifecycle))
 - `--trace`
 
 Interactive input:

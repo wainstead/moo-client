@@ -21,7 +21,11 @@ Priority order:
 - Proxy never generates commands on its own.
 - UI must not parse raw network text directly; raw text classification belongs in `core/`.
 
-## Protocol (locked)
+## Protocol development
+
+Follow the [approved relay continuity contract](docs/RELAY_CONTINUITY.md) for relay and future client work. There is one negotiated protocol and no compatibility mode.
+
+### Historical pre-v1 protocol (Swift clients pending migration)
 
 Client -> Proxy
 - `HELLO <session-id>`
@@ -44,7 +48,7 @@ Offsets are against raw upstream byte stream.
 - Accepts WebSocket clients.
 - Broadcasts upstream bytes as `DATA`.
 - Maintains stream offset and 1 MB rolling buffer.
-- Supports `RESUME <offset>` replay from available window.
+- Supports session-bound `RESUME <session-id> <offset>` within the retained window.
 
 Key files:
 - `proxy/cmd/mooproxy/main.go`

@@ -17,7 +17,7 @@ Architecture model: single upstream MOO connection, multiple concurrent WebSocke
 - Phase 8: minimal iOS chat UI layer (done)
 - CLI plan (A-D): interactive/debug CLI, persisted resume state, classifier parity fixtures, scripted scenarios (done)
 
-See `SPEC.md` for protocol and scope rules.
+The [approved relay continuity contract](docs/RELAY_CONTINUITY.md) defines the protocol now required by the Go relay. The Rust CLI and WebSocket test driver implement v1. The native Swift clients still use the earlier handshake.
 Testing instructions live in `TESTING.md`.
 Top-level convenience commands are available via `Makefile` (run `make help`).
 Development guidelines live in `HACKING.md`.
@@ -139,10 +139,9 @@ cd moo-client
 ./scripts/run_client.sh
 ```
 
-Example protocol lines:
+After the driver prints WELCOME and READY, enter application commands:
 
 ```text
-HELLO test-session
 SEND connect wizard wizardtest
 SEND look
 PING

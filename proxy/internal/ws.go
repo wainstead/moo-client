@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+var errFragmented = errors.New("fragmentation_unsupported")
+
+const continuityProtocol = "moo-continuity-v1"
+
 const defaultWriteWait = 5 * time.Second
 const defaultReadWait = 2 * time.Minute
 const maxIncomingFramePayload = 1 << 20
@@ -37,6 +41,10 @@ func UpgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 		return nil, errors.New("not a websocket upgrade")
 	}
 
+	if !offersContinuity(r.Header.Values("Sec-WebSocket-Protocol")) {
+		return nil, errors.New("missing supported websocket subprotocol")
+	}
+
 	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
 	if key == "" {
 		return nil, errors.New("missing Sec-WebSocket-Key")
@@ -55,6 +63,7 @@ func UpgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Protocol: " + continuityProtocol + "\r\n" +
 		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
 	if _, err := rw.WriteString(resp); err != nil {
 		_ = conn.Close()
@@ -66,6 +75,17 @@ func UpgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 	}
 
 	return &wsConn{conn: conn, r: rw.Reader}, nil
+}
+
+func offersContinuity(fields []string) bool {
+	for _, field := range fields {
+		for _, token := range strings.Split(field, ",") {
+			if strings.TrimSpace(token) == continuityProtocol {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func computeAcceptKey(key string) string {
@@ -84,13 +104,14 @@ func headerContainsToken(v string, token string) bool {
 	return false
 }
 
-func (c *wsConn) writeLoop(ch <-chan outbound) {
+func (c *wsConn) writeLoop(ch <-chan outbound) error {
 	for msg := range ch {
 		_ = c.conn.SetWriteDeadline(time.Now().Add(defaultWriteWait))
 		if err := c.writeFrame(msg.opcode, msg.data); err != nil {
-			return
+			return err
 		}
 	}
+	return nil
 }
 
 func (c *wsConn) readFrame() (byte, []byte, error) {
@@ -142,6 +163,12 @@ func (c *wsConn) readFrame() (byte, []byte, error) {
 		payload[i] ^= mask[i%4]
 	}
 
+	if h[0]&0x80 == 0 || opcode == 0 {
+		return 0, nil, errFragmented
+	}
+	if opcode >= opClose && (ln > 125 || (opcode == opClose && ln == 1)) {
+		return 0, nil, errors.New("invalid control frame")
+	}
 	return opcode, payload, nil
 }
 
@@ -175,11 +202,11 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 	return err
 }
 
-func (c *wsConn) writeClose(code uint16, reason string) error {
+func closeMessage(code uint16, reason string) outbound {
 	payload := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(payload[:2], code)
 	copy(payload[2:], []byte(reason))
-	return c.writeFrame(opClose, payload)
+	return outbound{opClose, payload}
 }
 
 func (c *wsConn) close() error {

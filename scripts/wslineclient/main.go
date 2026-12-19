@@ -10,11 +10,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
-	"sync"
+	"time"
 )
+
+const protocol = "moo-continuity-v1"
 
 const (
 	opText   = 0x1
@@ -27,7 +31,6 @@ const (
 type wsClient struct {
 	conn net.Conn
 	r    *bufio.Reader
-	mu   sync.Mutex
 }
 
 func main() {
@@ -44,38 +47,145 @@ func main() {
 	defer c.conn.Close()
 
 	fmt.Println("Connected:", wsURL)
-	fmt.Println("Type protocol lines (e.g., HELLO test-session, SEND connect guest, PING)")
+	if err := c.attach(); err != nil {
+		fmt.Fprintln(os.Stderr, "attach:", err)
+		os.Exit(1)
+	}
+	fmt.Println("Type SEND <text> or PING")
 
+	if err := c.run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func (c *wsClient) run() error {
+	type incoming struct {
+		op      byte
+		payload []byte
+		err     error
+	}
+	frames := make(chan incoming)
+	lines := make(chan string)
 	go func() {
 		for {
 			op, p, err := c.readFrame()
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "read:", err)
-				os.Exit(1)
-			}
-			switch op {
-			case opText, opBinary:
-				fmt.Println(string(p))
-			case opPing:
-				_ = c.writeFrame(opPong, p)
-			case opClose:
-				fmt.Println("server closed connection")
-				os.Exit(0)
+			frames <- incoming{op, p, err}
+			if err != nil || op == opClose {
+				return
 			}
 		}
 	}()
-
-	s := bufio.NewScanner(os.Stdin)
-	for s.Scan() {
-		line := s.Text()
-		if err := c.writeFrame(opText, []byte(line+"\n")); err != nil {
-			fmt.Fprintln(os.Stderr, "write:", err)
-			os.Exit(1)
+	inputErr := make(chan error, 1)
+	go func() {
+		s := bufio.NewScanner(os.Stdin)
+		for s.Scan() {
+			lines <- s.Text()
+		}
+		inputErr <- s.Err()
+		close(lines)
+	}()
+	heartbeat := time.NewTicker(30 * time.Second)
+	defer heartbeat.Stop()
+	waiting, closing := false, false
+	for {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				if err := <-inputErr; err != nil {
+					return err
+				}
+				lines = nil
+				closing = true
+				c.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+				if err := c.writeFrame(opClose, nil); err != nil {
+					return err
+				}
+			} else if err := c.writeFrame(opText, []byte(line+"\n")); err != nil {
+				return err
+			}
+		case frame := <-frames:
+			if frame.err != nil {
+				return frame.err
+			}
+			switch frame.op {
+			case opText, opBinary:
+				fmt.Println(string(frame.payload))
+				if frame.op == opText && string(frame.payload) == "PONG" {
+					waiting = false
+				}
+			case opPing:
+				if !closing {
+					if err := c.writeFrame(opPong, frame.payload); err != nil {
+						return err
+					}
+				}
+			case opClose:
+				if !closing {
+					_ = c.writeFrame(opClose, frame.payload)
+				}
+				if closing && (len(frame.payload) == 0 || (len(frame.payload) >= 2 && binary.BigEndian.Uint16(frame.payload) == 1000)) {
+					return nil
+				}
+				return terminalError(frame.payload)
+			}
+		case <-heartbeat.C:
+			if closing {
+				continue
+			}
+			if waiting {
+				return errors.New("heartbeat timed out")
+			}
+			if err := c.writeFrame(opText, []byte("PING")); err != nil {
+				return err
+			}
+			waiting = true
 		}
 	}
-	if s.Err() != nil {
-		fmt.Fprintln(os.Stderr, "stdin:", s.Err())
+}
+
+func terminalError(p []byte) error {
+	if len(p) < 2 {
+		return errors.New("relay closed without reason")
 	}
+	return fmt.Errorf("relay Close %d %s", binary.BigEndian.Uint16(p), p[2:])
+}
+
+func (c *wsClient) control(prefix string) (string, error) {
+	op, p, err := c.readFrame()
+	if err != nil {
+		return "", err
+	}
+	if op == opClose {
+		_ = c.writeFrame(opClose, p)
+		return "", terminalError(p)
+	}
+	if op != opText || !strings.HasPrefix(string(p), prefix) {
+		return "", fmt.Errorf("expected %s, got %q", prefix, p)
+	}
+	fmt.Println(string(p))
+	return string(p[len(prefix):]), nil
+}
+
+func (c *wsClient) attach() error {
+	session, err := c.control("WELCOME ")
+	if err != nil {
+		return err
+	}
+	if session == "" || strings.ContainsAny(session, " \t\r\n") {
+		return errors.New("invalid WELCOME")
+	}
+	if err = c.writeFrame(opText, []byte("HELLO "+session)); err != nil {
+		return err
+	}
+	start, err := c.control("READY ")
+	if err != nil {
+		return err
+	}
+	if _, err = strconv.ParseUint(start, 10, 64); err != nil {
+		return err
+	}
+	return c.conn.SetDeadline(time.Time{})
 }
 
 func dialWS(raw string) (*wsClient, error) {
@@ -95,10 +205,11 @@ func dialWS(raw string) (*wsClient, error) {
 		path = "/"
 	}
 
-	conn, err := net.Dial("tcp", host)
+	conn, err := net.DialTimeout("tcp", host, 10*time.Second)
 	if err != nil {
 		return nil, err
 	}
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
 	r := bufio.NewReader(conn)
 
 	keyBytes := make([]byte, 16)
@@ -108,41 +219,24 @@ func dialWS(raw string) (*wsClient, error) {
 	}
 	key := base64.StdEncoding.EncodeToString(keyBytes)
 
-	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n", path, u.Host, key)
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: "+protocol+"\r\nSec-WebSocket-Key: %s\r\n\r\n", path, u.Host, key)
 	if _, err := conn.Write([]byte(req)); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 
-	status, err := r.ReadString('\n')
+	response, err := http.ReadResponse(r, nil)
 	if err != nil {
-		_ = conn.Close()
+		conn.Close()
 		return nil, err
 	}
-	if !strings.Contains(status, "101") {
-		_ = conn.Close()
-		return nil, fmt.Errorf("bad status: %s", strings.TrimSpace(status))
+	selected := response.Header.Values("Sec-WebSocket-Protocol")
+	if response.StatusCode != http.StatusSwitchingProtocols || len(selected) != 1 || selected[0] != protocol {
+		conn.Close()
+		return nil, fmt.Errorf("upgrade rejected: %s, selected %q", response.Status, selected)
 	}
-
-	headers := map[string]string{}
-	for {
-		line, err := r.ReadString('\n')
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			break
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) == 2 {
-			headers[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
-		}
-	}
-
 	expected := expectedAccept(key)
-	if headers["sec-websocket-accept"] != expected {
+	if response.Header.Get("Sec-WebSocket-Accept") != expected {
 		_ = conn.Close()
 		return nil, errors.New("invalid Sec-WebSocket-Accept")
 	}
@@ -203,8 +297,9 @@ func (c *wsClient) readFrame() (byte, []byte, error) {
 }
 
 func (c *wsClient) writeFrame(opcode byte, payload []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
 
 	h := make([]byte, 0, 14)
 	h = append(h, 0x80|opcode)

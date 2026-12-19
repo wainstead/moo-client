@@ -2,6 +2,10 @@
 
 Project status snapshot for `moo-client`.
 
+## Relay continuity
+
+`moo-continuity-v1` is approved. Regression tests cover v1 negotiation, session-bound replay, duplicate attachment rejection and publication during blocked historical delivery. The relay implements negotiation, atomic replay, bounded upstream command writes, slow-client isolation and bounded WebSocket termination. The Rust CLI and local end-to-end drivers use v1. Native Swift migration is pending. See [the contract](docs/RELAY_CONTINUITY.md).
+
 ## Phase status
 
 - Phase 1: Basic relay (complete)

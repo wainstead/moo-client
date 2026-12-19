@@ -63,7 +63,11 @@ Planned behavior:
 - NetBSD deployment should target only the Go proxy binary
 - default remote bind remains `127.0.0.1:9000` for SSH-tunnel usage
 
-## Locked protocol
+## Approved relay protocol
+
+The normative [relay continuity contract](docs/RELAY_CONTINUITY.md) requires `moo-continuity-v1`, session-bound resume and a `READY` boundary. Unsupported clients fail explicitly. The Go relay, Rust CLI and WebSocket test driver implement this attachment protocol. Swift client migration is pending.
+
+## Pre-v1 wire behavior (historical implementation)
 
 Proxy model: single upstream TCP session to MOO, multiple WebSocket clients attached to that session.
 

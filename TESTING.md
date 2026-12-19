@@ -62,6 +62,14 @@ cd ../macos-app
 swift build
 ```
 
+### Relay continuity regressions
+
+From `proxy/`, run `go test ./internal -run TestContinuity -count=1 -v`. The permanent v1 tests drive the frame handler and upstream pump over in-memory connections and exercise the HTTP upgrade on loopback. Run the Go suite with the race detector using `go test -race ./...`. The v1 negotiation and attachment cases should pass. The mid-replay case waits for a historical frame header and withholds the payload read while the upstream pump publishes live bytes. Timeouts guard against hangs and do not determine ordering.
+
+### Relay lifecycle
+
+From `proxy/`, run `go test -race -count=20 ./...`. The lifecycle cases use local pipes, a controlled final read returning bytes with EOF, and blocked payload writes. They cover independent observers, slow-client isolation, both Close directions, timeout expiry, late attachment, incomplete commands and at-most-once submission across disconnect. Tests shorten the production deadlines for expiry cases. On macOS toolchains requiring external linking, add `-ldflags=-linkmode=external`.
+
 ## 2. Start local LambdaMOO
 
 From repo root:
@@ -131,7 +139,7 @@ Or run a scripted smoke check:
 make cli-smoke
 ```
 
-Note: `cli-smoke` and `cli-scenario` also reset local MOO state before running.
+The CLI checks require READY on both attachments. The scenario checks one HELLO, one session-bound RESUME and explicit rejection of a future cursor without changing the saved checkpoint. The WebSocket driver handles WELCOME and HELLO automatically. These smoke tests reset the local Docker test database.
 
 Run scripted scenario mode check:
 
