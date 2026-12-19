@@ -1,15 +1,23 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
 use moo_core::classify_line;
 use serde::{Deserialize, Serialize};
-use tokio::io::{self, AsyncBufReadExt, BufReader};
+use std::io::BufRead;
 use tokio::sync::mpsc;
-use tokio::time::{sleep, Duration};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio::time::{sleep, timeout, Duration, Instant};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type Error = Box<dyn std::error::Error>;
+const PROTOCOL: &str = "moo-continuity-v1";
+const IO_WAIT: Duration = Duration::from_secs(10);
+const HEARTBEAT: Duration = Duration::from_secs(30);
 
 #[derive(Parser, Debug)]
 #[command(name = "moo-cli")]
@@ -35,7 +43,8 @@ enum Commands {
         #[arg(long)]
         state_file: Option<PathBuf>,
 
-        #[arg(long)]
+        /// Always request retained history (HELLO). Live-only attachment is unavailable.
+        #[arg(long, conflicts_with = "resume_offset")]
         no_resume: bool,
 
         #[arg(long)]
@@ -62,7 +71,8 @@ enum Commands {
         #[arg(long)]
         state_file: Option<PathBuf>,
 
-        #[arg(long)]
+        /// Always request retained history (HELLO). Live-only attachment is unavailable.
+        #[arg(long, conflicts_with = "resume_offset")]
         no_resume: bool,
 
         #[arg(long)]
@@ -215,13 +225,30 @@ async fn run_connect(
     config: ConnectConfig,
     input_mode: InputMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut state = resolve_initial_state(
-        config.session_id.clone(),
-        config.resume_offset,
-        config.state_file.as_deref(),
-    )?;
-
-    save_state_if_enabled(config.state_file.as_deref(), &state)?;
+    let saved = load_state_if_enabled(config.state_file.as_deref())?;
+    let mut expected_session = config.session_id.clone();
+    let mut cursor = config.resume_offset;
+    if !config.no_resume {
+        if let Some(saved) = saved {
+            if expected_session
+                .as_ref()
+                .is_some_and(|s| s != &saved.session_id)
+            {
+                return Err("explicit session conflicts with checkpoint".into());
+            }
+            expected_session = Some(saved.session_id);
+            cursor = cursor.or(Some(saved.last_offset));
+        }
+    }
+    if expected_session
+        .as_ref()
+        .is_some_and(|s| s.is_empty() || s.chars().any(char::is_whitespace))
+    {
+        return Err("session ID must be a single nonempty token".into());
+    }
+    if cursor.is_some() && expected_session.is_none() {
+        return Err("a resume offset requires --session-id or a saved checkpoint".into());
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
     match input_mode {
@@ -230,73 +257,175 @@ async fn run_connect(
     }
 
     loop {
-        let control = run_single_connection(&config, &mut state, &mut rx).await?;
+        let mut request = config.ws_url.as_str().into_client_request()?;
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", PROTOCOL.parse()?);
+        let (mut socket, response) = timeout(IO_WAIT, connect_async(request)).await??;
+        let mut selected = response.headers().get_all("Sec-WebSocket-Protocol").iter();
+        if selected.next().and_then(|h| h.to_str().ok()) != Some(PROTOCOL)
+            || selected.next().is_some()
+        {
+            return Err("relay did not select moo-continuity-v1".into());
+        }
+        let welcome = control(&mut socket).await?;
+        let session = welcome
+            .strip_prefix("WELCOME ")
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+            .ok_or("expected WELCOME <session>")?;
+        if config.raw {
+            println!("raw-control: {welcome}");
+        }
+        println!("welcome: {session}");
+        let bound = expected_session.as_deref().unwrap_or(session);
+        let request = match cursor {
+            Some(c) => format!("RESUME {bound} {c}"),
+            None => format!("HELLO {bound}"),
+        };
+        send(&mut socket, Message::Text(request.clone())).await?;
+        if config.trace {
+            println!("trace: sent {request}");
+        }
+        let ready = control(&mut socket).await?;
+        let start = ready_offset(&ready, cursor)?;
+        if session != bound {
+            return Err("relay accepted a mismatched session".into());
+        }
+        if config.raw {
+            println!("raw-control: {ready}");
+        }
+        println!("ready: {start}");
+        let mut state = SessionState {
+            session_id: session.into(),
+            current_offset: start,
+        };
         save_state_if_enabled(config.state_file.as_deref(), &state)?;
-        match control {
+        let mut next_cursor = None;
+        let outcome =
+            run_attached(&config, &mut state, &mut next_cursor, &mut socket, &mut rx).await?;
+        graceful_close(&mut socket).await?;
+        match outcome {
             LoopControl::Exit => break,
-            LoopControl::Reconnect => continue,
+            LoopControl::Reconnect => {
+                expected_session = Some(state.session_id);
+                cursor = if config.no_resume {
+                    None
+                } else {
+                    Some(next_cursor.unwrap_or(state.current_offset))
+                };
+            }
         }
     }
-
     Ok(())
 }
 
-async fn run_single_connection(
+fn ready_offset(line: &str, requested: Option<u64>) -> Result<u64, Error> {
+    let digits = line
+        .strip_prefix("READY ")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("expected READY <offset>")?;
+    let start = digits.parse()?;
+    if requested.is_some_and(|n| n != start) {
+        return Err("READY differs from requested checkpoint".into());
+    }
+    Ok(start)
+}
+
+async fn send(socket: &mut Socket, msg: Message) -> Result<(), Error> {
+    timeout(IO_WAIT, socket.send(msg)).await??;
+    Ok(())
+}
+
+async fn closed(
+    socket: &mut Socket,
+    frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame<'_>>,
+) -> Error {
+    // Tungstenite queues the peer Close acknowledgement on read.
+    let _ = timeout(IO_WAIT, socket.flush()).await;
+    match frame {
+        Some(f) => {
+            let code = u16::from(f.code);
+            let advice = match (code, f.reason.as_ref()) {
+                (1008, "history_expired" | "session_changed") => {
+                    "request retained history explicitly to start fresh"
+                }
+                (1008, "ahead_of_tip" | "invalid_offset") => {
+                    "verify the session and requested cursor"
+                }
+                (1008, "slow_client") => "reconnect using the last applied checkpoint",
+                (1011, "upstream_down") => "the upstream session ended",
+                _ => "attachment ended",
+            };
+            format!("relay Close {code} {}: {advice}", f.reason).into()
+        }
+        None => "relay closed without a reason".into(),
+    }
+}
+
+async fn control(socket: &mut Socket) -> Result<String, Error> {
+    match timeout(IO_WAIT, socket.next())
+        .await?
+        .ok_or("EOF during attachment")??
+    {
+        Message::Text(line) => Ok(line),
+        Message::Close(frame) => Err(closed(socket, frame).await),
+        _ => Err("unexpected frame during attachment".into()),
+    }
+}
+
+async fn graceful_close(socket: &mut Socket) -> Result<(), Error> {
+    send(socket, Message::Close(None)).await?;
+    timeout(IO_WAIT, async {
+        while let Some(msg) = socket.next().await {
+            if let Message::Close(frame) = msg? {
+                if let Some(f) = frame {
+                    if u16::from(f.code) != 1000 {
+                        return Err(closed(socket, Some(f)).await);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        Err::<(), Error>("EOF before Close acknowledgement".into())
+    })
+    .await?
+}
+
+async fn run_attached(
     config: &ConnectConfig,
     state: &mut SessionState,
+    next_cursor: &mut Option<u64>,
+    socket: &mut Socket,
     rx: &mut mpsc::UnboundedReceiver<Outbound>,
-) -> Result<LoopControl, Box<dyn std::error::Error>> {
-    if config.trace {
-        println!(
-            "trace: connect ws_url={} session_id={} resume_offset={}",
-            config.ws_url, state.session_id, state.current_offset
-        );
-    }
-
-    let (stream, _) = connect_async(&config.ws_url).await?;
-    println!("connected: {}", config.ws_url);
-
-    let (mut write, mut read) = stream.split();
-
-    write
-        .send(Message::Text(
-            format!("HELLO {}\n", state.session_id).into(),
-        ))
-        .await?;
-    if config.trace {
-        println!("trace: sent HELLO {}", state.session_id);
-    }
-
-    if !config.no_resume && state.current_offset > 0 {
-        write
-            .send(Message::Text(
-                format!("RESUME {}\n", state.current_offset).into(),
-            ))
-            .await?;
-        if config.trace {
-            println!("trace: sent RESUME {}", state.current_offset);
-        }
-    }
-
+) -> Result<LoopControl, Error> {
+    let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut awaiting_pong = false;
+    let mut resume_input = Instant::now();
     let mut receive_buffer: Vec<u8> = Vec::new();
 
     loop {
         tokio::select! {
-            maybe_out = rx.recv() => {
+            _ = heartbeat.tick() => {
+                if awaiting_pong {return Err("heartbeat timed out".into());}
+                send(socket, Message::Text("PING".into())).await?;
+                awaiting_pong = true;
+            }
+            maybe_out = async {tokio::time::sleep_until(resume_input).await; rx.recv().await} => {
                 match maybe_out {
                     Some(Outbound::RawLine(line)) => {
                         match parse_command(&line) {
                             Command::Send(text) => {
                                 if config.trace {
-                                    println!("trace: sent SEND {}", text);
+                                    println!("trace: SEND");
                                 }
-                                write.send(Message::Text(format!("SEND {text}\n").into())).await?;
+                                send(socket, Message::Text(format!("SEND {text}"))).await.map_err(|e| format!("SEND delivery uncertain: {e}"))?;
                             }
                             Command::Ping => {
                                 if config.trace {
                                     println!("trace: sent PING");
                                 }
-                                write.send(Message::Text("PING\n".into())).await?;
+                                send(socket, Message::Text("PING".into())).await?;
                             }
                             Command::Offset => {
                                 println!("offset={}", state.current_offset);
@@ -305,18 +434,18 @@ async fn run_single_connection(
                                 if config.trace {
                                     println!("trace: wait {wait_ms}ms");
                                 }
-                                sleep(Duration::from_millis(wait_ms)).await;
+                                resume_input = Instant::now() + Duration::from_millis(wait_ms);
                             }
                             Command::Resume(new_offset) => {
-                                state.current_offset = new_offset;
+                                if config.no_resume { return Err("offset override conflicts with --no-resume".into()); }
+                                *next_cursor = Some(new_offset);
                                 println!("resume_offset={new_offset}");
-                                save_state_if_enabled(config.state_file.as_deref(), state)?;
                             }
                             Command::Reconnect(maybe_offset) => {
                                 if let Some(new_offset) = maybe_offset {
-                                    state.current_offset = new_offset;
+                                    if config.no_resume { return Err("offset override conflicts with --no-resume".into()); }
+                                    *next_cursor = Some(new_offset);
                                     println!("resume_offset={new_offset}");
-                                    save_state_if_enabled(config.state_file.as_deref(), state)?;
                                 }
                                 println!("reconnecting...");
                                 if config.trace {
@@ -343,7 +472,7 @@ async fn run_single_connection(
                     }
                 }
             }
-            maybe_msg = read.next() => {
+            maybe_msg = socket.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
                         for line in text.split('\n') {
@@ -354,29 +483,19 @@ async fn run_single_connection(
                                 println!("raw-control: {line}");
                             }
                             if line == "PONG" {
+                                awaiting_pong = false;
                                 if config.trace {
                                     println!("trace: recv PONG");
                                 }
                                 println!("pong");
-                            } else if let Some(rest) = line.strip_prefix("WELCOME ") {
-                                if config.trace {
-                                    println!("trace: recv WELCOME {rest}");
-                                }
-                                println!("welcome: {rest}");
                             } else {
-                                if config.trace {
-                                    println!("trace: recv control {line}");
-                                }
-                                println!("control: {line}");
+                                return Err(format!("unexpected control after READY: {line}").into());
                             }
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
                         if !bin.starts_with(b"DATA ") {
-                            if config.raw {
-                                println!("raw-binary: {} bytes", bin.len());
-                            }
-                            continue;
+                            return Err("binary frame missing DATA prefix".into());
                         }
                         let payload = &bin[5..];
                         if config.raw {
@@ -394,7 +513,7 @@ async fn run_single_connection(
                         while let Some(newline_idx) = receive_buffer.iter().position(|b| *b == b'\n') {
                             let line_bytes: Vec<u8> = receive_buffer.drain(..=newline_idx).collect();
                             let text_bytes = &line_bytes[..line_bytes.len() - 1];
-                            state.current_offset += line_bytes.len() as u64;
+                            state.current_offset = state.current_offset.checked_add(line_bytes.len() as u64).ok_or("stream offset overflow")?;
                             save_state_if_enabled(config.state_file.as_deref(), state)?;
 
                             if let Ok(raw_line) = std::str::from_utf8(text_bytes) {
@@ -411,22 +530,11 @@ async fn run_single_connection(
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_))) => {
-                        if config.trace {
-                            println!("trace: server sent close");
-                        }
-                        println!("server closed connection");
-                        return Ok(LoopControl::Exit);
-                    }
+                    Some(Ok(Message::Close(frame))) => return Err(closed(socket, frame).await),
+                    Some(Ok(Message::Ping(_))) => { timeout(IO_WAIT, socket.flush()).await??; }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => return Err(Box::new(err)),
-                    None => {
-                        if config.trace {
-                            println!("trace: websocket stream ended");
-                        }
-                        println!("connection ended");
-                        return Ok(LoopControl::Exit);
-                    }
+                    None => return Err("connection ended without Close".into()),
                 }
             }
         }
@@ -434,30 +542,16 @@ async fn run_single_connection(
 }
 
 fn spawn_stdin_task(tx: mpsc::UnboundedSender<Outbound>) {
-    tokio::spawn(async move {
-        let stdin = io::stdin();
-        let mut reader = BufReader::new(stdin).lines();
-        println!(
-            "interactive mode: type text to SEND, /ping, /offset, /wait <ms>, /reconnect [offset], /quit"
-        );
-
-        loop {
-            match reader.next_line().await {
-                Ok(Some(line)) => {
-                    if tx.send(Outbound::RawLine(line)).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    let _ = tx.send(Outbound::Quit);
-                    break;
-                }
-                Err(_) => {
-                    let _ = tx.send(Outbound::Quit);
-                    break;
-                }
+    // An idle terminal read must not keep the Tokio runtime alive on network failure.
+    std::thread::spawn(move || {
+        println!("interactive mode: type text to SEND, /ping, /offset, /wait <ms>, /reconnect [offset], /quit");
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(Outbound::RawLine(line)).is_err() {
+                return;
             }
         }
+        let _ = tx.send(Outbound::Quit);
     });
 }
 
@@ -484,14 +578,6 @@ fn load_scenario_lines(path: &Path) -> Result<Vec<String>, Box<dyn std::error::E
         out.push(line.to_string());
     }
     Ok(out)
-}
-
-fn default_session_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("moo-cli-{nanos}")
 }
 
 fn parse_command(line: &str) -> Command {
@@ -529,24 +615,6 @@ fn parse_command(line: &str) -> Command {
         };
     }
     Command::Unknown(line.to_string())
-}
-
-fn resolve_initial_state(
-    session_id_arg: Option<String>,
-    resume_offset_arg: Option<u64>,
-    state_file: Option<&Path>,
-) -> Result<SessionState, Box<dyn std::error::Error>> {
-    let loaded = load_state_if_enabled(state_file)?;
-    let session_id = session_id_arg
-        .or_else(|| loaded.as_ref().map(|s| s.session_id.clone()))
-        .unwrap_or_else(default_session_id);
-    let current_offset = resume_offset_arg
-        .or_else(|| loaded.as_ref().map(|s| s.last_offset))
-        .unwrap_or(0);
-    Ok(SessionState {
-        session_id,
-        current_offset,
-    })
 }
 
 fn load_state_if_enabled(
@@ -618,6 +686,14 @@ mod tests {
             Command::Resume(123) => {}
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ready_uses_absolute_floor_and_never_clamps_resume() {
+        assert_eq!(super::ready_offset("READY 900", None).unwrap(), 900);
+        assert_eq!(super::ready_offset("READY 0", Some(0)).unwrap(), 0);
+        assert!(super::ready_offset("READY 5", Some(4)).is_err());
+        assert!(super::ready_offset("READY +5", None).is_err());
     }
 
     #[test]

@@ -1,9 +1,11 @@
 package internal
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -243,4 +245,51 @@ func TestLifecycleDisconnectAfterCommandAcceptance(t *testing.T) {
 		t.Fatalf("upstream after reconnect: %q, want %q: %v", got, want, err)
 	}
 	f.assertTranscript("")
+}
+
+func TestLifecycleWriterAdmissionTimeout(t *testing.T) {
+	f := newContinuityFixture(t)
+	f.relay.writeBudget = 30 * time.Millisecond
+	// Occupy the serialization slot without starting an upstream write.
+	// Only admission can time out in this schedule.
+	f.relay.writeSlot <- struct{}{}
+	defer func() { <-f.relay.writeSlot }()
+	f.attach()
+	f.command("SEND look")
+	f.expectFrame(opClose, "\x03\xf3upstream_down")
+	f.sendFrame(0x88, "")
+	if n, err := f.upstream.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("command waiting for admission reached upstream: %d %v", n, err)
+	}
+}
+
+func TestLifecycleConcurrentCommands(t *testing.T) {
+	a := newContinuityFixture(t)
+	b := *a
+	a.attach()
+	b.attach()
+	// Both handlers can consume their first frame, but neither upstream
+	// write can complete until the test starts reading the shared pipe.
+	a.command("SEND a1\nSEND a2")
+	b.command("SEND b1\nSEND b2")
+	a.upstream.SetReadDeadline(time.Now().Add(time.Second))
+	reader := bufio.NewReader(a.upstream)
+	var fromA, fromB []string
+	for i := 0; i < 4; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch line {
+		case "a1\n", "a2\n":
+			fromA = append(fromA, line)
+		case "b1\n", "b2\n":
+			fromB = append(fromB, line)
+		default:
+			t.Fatalf("corrupt upstream command %q", line)
+		}
+	}
+	if strings.Join(fromA, "") != "a1\na2\n" || strings.Join(fromB, "") != "b1\nb2\n" {
+		t.Fatalf("unexpected per-client order: %q %q", fromA, fromB)
+	}
 }

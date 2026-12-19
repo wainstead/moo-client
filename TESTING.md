@@ -139,7 +139,7 @@ Or run a scripted smoke check:
 make cli-smoke
 ```
 
-Note: `cli-smoke` and `cli-scenario` also reset local MOO state before running.
+The CLI checks require READY on both attachments. The scenario checks one HELLO, one session-bound RESUME and explicit rejection of a future cursor without changing the saved checkpoint. The WebSocket driver handles WELCOME and HELLO automatically. These smoke tests reset the local Docker test database.
 
 Run scripted scenario mode check:
 

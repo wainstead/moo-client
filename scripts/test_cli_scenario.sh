@@ -92,7 +92,9 @@ if ! grep -q '^reconnecting\.\.\.' "$CLI_LOG"; then
   exit 1
 fi
 
-if ! grep -q '^trace: sent HELLO ' "$CLI_LOG"; then
+if [[ "$(grep -c '^trace: sent HELLO ' "$CLI_LOG")" != 1 ||
+      "$(grep -c '^trace: sent RESUME ' "$CLI_LOG")" != 1 ||
+      "$(grep -c '^ready: ' "$CLI_LOG")" != 2 ]]; then
   echo "[FAIL] scenario missing trace output"
   echo "--- cli log ---"
   cat "$CLI_LOG"
@@ -119,5 +121,16 @@ if [[ ! -s "$STATE_FILE" ]]; then
   cat "$CLI_LOG"
   exit 1
 fi
+
+# An explicitly rejected debug cursor must not overwrite the accepted checkpoint.
+checkpoint=$(cat "$STATE_FILE")
+if (cd core && cargo run --quiet --bin moo-cli -- connect \
+    --ws-url "ws://127.0.0.1:${TEST_PORT}/ws" --state-file "$STATE_FILE" \
+    --resume-offset 18446744073709551615 </dev/null) >"$CLI_LOG" 2>&1; then
+  echo "[FAIL] future cursor was accepted"
+  exit 1
+fi
+grep -q "Close 1008 ahead_of_tip" "$CLI_LOG"
+[[ "$(cat "$STATE_FILE")" == "$checkpoint" ]]
 
 echo "[PASS] moo-cli scenario smoke test succeeded"

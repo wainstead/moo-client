@@ -126,7 +126,7 @@ exec 3>"$CLIENT_FIFO"
 
 expect_pattern "WELCOME " 15 || fail "did not receive WELCOME"
 
-send_line 'HELLO smoke-test'
+expect_pattern "READY " 10 || fail "fresh attachment was not accepted"
 # Some DBs emit a login banner immediately, others do not.
 # We validate true end-to-end behavior via successful login/command flow below.
 expect_pattern "DATA " 5 || true

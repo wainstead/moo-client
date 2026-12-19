@@ -65,7 +65,7 @@ Planned behavior:
 
 ## Approved relay protocol
 
-The normative [relay continuity contract](docs/RELAY_CONTINUITY.md) requires `moo-continuity-v1`, session-bound resume and a `READY` boundary. Unsupported clients fail explicitly. The relay implements this attachment protocol. Client migration is pending.
+The normative [relay continuity contract](docs/RELAY_CONTINUITY.md) requires `moo-continuity-v1`, session-bound resume and a `READY` boundary. Unsupported clients fail explicitly. The Go relay, Rust CLI and WebSocket test driver implement this attachment protocol. Swift client migration is pending.
 
 ## Pre-v1 wire behavior (historical implementation)
 

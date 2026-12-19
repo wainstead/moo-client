@@ -25,7 +25,7 @@ Priority order:
 
 Follow the [approved relay continuity contract](docs/RELAY_CONTINUITY.md) for relay and future client work. There is one negotiated protocol and no compatibility mode.
 
-### Historical pre-v1 protocol (clients pending migration)
+### Historical pre-v1 protocol (Swift clients pending migration)
 
 Client -> Proxy
 - `HELLO <session-id>`

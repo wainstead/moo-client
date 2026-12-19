@@ -5,7 +5,10 @@ look
 /offset
 /ping
 /reconnect
+# Resume the accepted WELCOME session, including if the cursor is zero.
 /wait 400
 look
+/ping
+/wait 200
 /offset
 /quit

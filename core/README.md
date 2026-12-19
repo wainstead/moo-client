@@ -97,3 +97,13 @@ Interactive commands:
 - `/resume <offset>`: set resume offset for next reconnect
 - `/reconnect [offset]`: reconnect using current (or provided) offset
 - `/quit`: exit
+
+### Continuity v1 options and lifecycle
+
+The CLI verifies the selected WebSocket subprotocol and waits for WELCOME. Without a checkpoint it sends one session-bound HELLO for retained history. With a checkpoint it sends one RESUME, including at byte zero. READY supplies the absolute starting offset. The persisted cursor advances across complete newline-terminated byte records. An incomplete tail is replayed on reconnect.
+
+- `--session-id` identifies the expected upstream session. Old client-generated IDs in state files do not identify a v1 session. Use a new state file or explicitly request fresh history.
+- `--resume-offset` requires an explicit or saved session. A failed override leaves the saved cursor intact. Interactive `/resume N` stages an override for the next reconnect; it does not rewrite the active cursor.
+- `--no-resume` makes every attachment a fresh HELLO, including explicit reconnects. It can replace a saved checkpoint after READY. Combining it with an offset override is an error. The protocol has no live-only attachment, and the CLI offers no such mode.
+- A terminal Close is acknowledged and reported with its code and reason. Network failure ends the invocation. Restart explicitly with a checkpoint to resume. No SEND is automatically retried.
+- The CLI sends an application PING every 30 seconds while attached and requires a PONG by the next heartbeat. Network processing continues during `/wait`. Connect, attachment control reads, writes and the Close exchange use bounded waits.

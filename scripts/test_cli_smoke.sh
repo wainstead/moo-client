@@ -79,7 +79,12 @@ echo "[INFO] Running moo-cli scripted session"
   sleep 1
   printf '/quit\n'
 } | (cd core && cargo run --quiet --bin moo-cli -- connect --ws-url "ws://127.0.0.1:${TEST_PORT}/ws" --state-file "$STATE_FILE" --json) \
-  >"$CLI_LOG" || true
+  >"$CLI_LOG"
+
+if [[ "$(grep -c '^ready:' "$CLI_LOG")" != 2 ]]; then
+  echo "[FAIL] expected two accepted attachments"
+  exit 1
+fi
 
 if ! grep -q '^welcome:' "$CLI_LOG"; then
   echo "[FAIL] moo-cli did not receive WELCOME"

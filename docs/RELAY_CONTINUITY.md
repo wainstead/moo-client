@@ -1,6 +1,6 @@
 # Approved relay continuity contract
 
-Status: approved target for the unreleased relay and clients. The Go relay implements negotiation, attachment validation and the replay-to-live handoff. The Go relay also implements bounded command writes, per-client failure isolation and bounded terminal draining. Native and CLI client migration is pending.
+Status: approved target for the unreleased relay and clients. The Go relay implements negotiation, attachment validation and the replay-to-live handoff. The Go relay also implements bounded command writes, per-client failure isolation and bounded terminal draining. The Rust CLI and local WebSocket test driver use v1. Native Swift client migration is pending.
 
 ## Negotiation and attachment
 
